@@ -2,7 +2,7 @@
 
 A Skynet-themed side panel for Claude Code. It opens a 30-column widget pane
 titled "Skynet" that shows a bundled ANSI logo, your model, usage limits and
-context usage, and a small status line that reacts to running subagents.
+context usage, and a small status line that counts running tasks.
 
 ![Skynet panel](docs/screenshot.png)
 
@@ -16,9 +16,10 @@ context usage, and a small status line that reacts to running subagents.
 - A "Context" bar with the context percent (only when it is known).
 - Bar color by usage: under 70% green, under 90% yellow, otherwise red.
 - Status line at the bottom:
-  - `N terminators active` with a red crosshair bouncing across a 5-cell
-    field while subagents/teammates are running or pending.
-  - `searching for targets` with a bouncing dot otherwise.
+  - `N terminators active` with a red crosshair while tasks are running: the
+    total of subagents, teammates, background shells, monitors and workflows.
+  - `searching for targets...` otherwise.
+- Nothing in the panel is animated.
 
 ## Command
 
@@ -41,9 +42,13 @@ Add this directory as a plugin marketplace in Claude Code, then install the
 
 - `session.start` registers the `/ansi` command, loads the logo into the `doc`
   atom, opens the pane (id `skynet-panel`, 30 columns, widget placement), and
-  starts a 350 ms `clock.every` timer. Each tick counts agents with
-  `$.agent.list()` (status `running` or `pending`) and advances the animation
-  frame (8 frames).
+  starts a 1 s `clock.every` timer. Each tick counts agents with
+  `$.agent.list()` (status `running` or `pending`); the pane is redrawn only
+  when the count changes, or once a minute for the time until reset.
+- `tool.call` adds a background shell, monitor or workflow when its call
+  returns; `TaskStop` and the task's notification (`prompt.submit`) remove it.
+- `classic.Stop` and `classic.SubagentStop` replace that list with the engine's
+  own list of in-flight work, which corrects anything missed.
 - `session.end` cancels the timer.
 - `session.measure` copies rate limits and context percent into the `meter` atom.
 - `ui.render` draws the `Pane` component from the `doc`, `meter` and `activity`
@@ -67,7 +72,5 @@ docs/screenshot.png              screenshot used in this README
 
 - There is no build or test setup in this repo.
 - Type declarations for the plugin API live in `.claude-plugin/types`.
-- The animation timer is started in `session.start`, so after `/reload-plugins`
-  it may need a new session to resume.
-- The crosshair glyph's width depends on the terminal font, so the bounce may
-  look uneven in some fonts.
+- The plugin API has no call that lists every task. A background task that
+  ends without a notification stays in the count until the next stop.

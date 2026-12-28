@@ -1,23 +1,16 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { Activity, AnsiDoc, Meter } from '../types'
 
 const activity = atom(
   { plugin: 'skynet-panel', key: 'activity' } as const,
-  { agents: 0, frame: 0 } as Activity,
-  { shape: 'activity-1' },
+  { agents: 0, background: [], minute: 0 } as Activity,
+  { shape: 'activity-2' },
 )
 
-// The one animation/poll interval; replaced on every session.start.
+// The one poll interval; replaced on every session.start.
 let ticker: { cancel: () => void } | null = null
-
-const SCAN_WIDTH = 5
-// Dot position bounces 0..4..0 (period 8).
-function dotPos(frame: number): number {
-  const p = ((frame % (2 * (SCAN_WIDTH - 1))) + 2 * (SCAN_WIDTH - 1)) % (2 * (SCAN_WIDTH - 1))
-  return p < SCAN_WIDTH ? p : 2 * (SCAN_WIDTH - 1) - p
-}
 
 const meter = atom(
   { plugin: 'skynet-panel', key: 'meter' } as const,
@@ -161,7 +154,7 @@ function parseLines(lines: string[]): Span[][] {
   })
 }
 
-type Ctx = Parameters<typeof update>[0]
+type Ctx = EngineInterface
 
 // Loads the bundled logo into the doc atom. Called from session.start and,
 // as a fallback, from ui.render, because session.start does not run again on
@@ -184,20 +177,60 @@ async function loadLogo($: Ctx): Promise<AnsiDoc | null> {
   return loaded
 }
 
-// Starts the animation/poll interval if it is not running. Also called from
+// The id of the background task a tool call left running, if any.
+function startedTask(tool: string, result: unknown): string | undefined {
+  if (typeof result !== 'object' || result === null) return undefined
+  const r = result as { backgroundTaskId?: unknown; taskId?: unknown }
+  const id = tool === 'Monitor' || tool === 'Workflow' ? r.taskId : r.backgroundTaskId
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+// The ids of tasks a notification says have ended. A monitor's event carries
+// no status: that monitor is still running.
+function endedTasks(text: string): string[] {
+  return [...text.matchAll(/<task-notification>[\s\S]*?<\/task-notification>/g)].flatMap(([block]) => {
+    const id = /<task-id>([^<]+)<\/task-id>/.exec(block)?.[1]?.trim()
+    return id && /<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(block) ? [id] : []
+  })
+}
+
+async function addTask($: Ctx, id: string): Promise<void> {
+  await update($, activity, a =>
+    a.background.includes(id) ? a : { ...a, background: [...a.background, id] },
+  )
+}
+
+async function removeTasks($: Ctx, ids: string[]): Promise<void> {
+  if (ids.length === 0) return
+  await update($, activity, a => ({ ...a, background: a.background.filter(id => !ids.includes(id)) }))
+}
+
+type InFlight = readonly { id: string; type: string }[] | undefined
+
+// The engine's own list of in-flight work, given at each stop, replaces what
+// was tracked. Agents are left out: the poll counts them.
+async function syncTasks($: Ctx, tasks: InFlight): Promise<void> {
+  if (!tasks) return
+  const agents = new Set((await $.agent.list()).map(a => a.id))
+  const background = tasks
+    .filter(t => t.type !== 'subagent' && t.type !== 'teammate' && !agents.has(t.id))
+    .map(t => t.id)
+  await update($, activity, a => ({ ...a, background }))
+}
+
+// Starts the poll interval if it is not running. Also called from
 // ui.render, because after /clear session.end can cancel the ticker that the
-// new session.start just created.
+// new session.start just created. It writes, and so redraws, only when the
+// agent count changes or a minute passes (for the time until reset).
 function ensureTicker($: Ctx): void {
   if (ticker) return
-  ticker = $.clock.every(350, async () => {
-    let n = 0
+  ticker = $.clock.every(1000, async () => {
     try {
-      n = (await $.agent.list()).filter(a => a.status === 'running' || a.status === 'pending').length
-    } catch {
-      n = 0
-    }
-    try {
-      await update($, activity, a => ({ agents: n, frame: (a.frame + 1) % 8 }))
+      const agents = (await $.agent.list()).filter(a => a.status === 'running' || a.status === 'pending').length
+      const minute = Math.floor((await $.clock.now()) / 60000)
+      const a = await read($, activity)
+      if (a.agents === agents && a.minute === minute) return
+      await update($, activity, cur => ({ ...cur, agents, minute }))
     } catch {
       // Skip this tick; the next one retries.
     }
@@ -214,7 +247,7 @@ export const register: Register = on => {
     await loadLogo($)
     void $.ui.open({ id: PANE, title: 'Skynet', columns: 30, placement: 'widget' })
 
-    // One interval: counts active agents and animates the idle scanner.
+    // One interval: counts active agents.
     ticker?.cancel()
     ticker = null
     ensureTicker($)
@@ -224,6 +257,46 @@ export const register: Register = on => {
   on('session.end', async (_$, e, next) => {
     ticker?.cancel()
     ticker = null
+    return next(e)
+  })
+
+  // Background shells, monitors and workflows: added when the call that starts
+  // one returns, removed when it is stopped or its notification arrives.
+  on('tool.call', async ($, e, next) => {
+    const out = await next(e)
+    try {
+      if (out.deny === undefined && !out.isError) {
+        const id = startedTask(e.tool, out.result)
+        if (id) await addTask($, id)
+        if (e.tool === 'TaskStop') {
+          const stopped = (out.result as { task_id?: string } | undefined)?.task_id
+          if (stopped) await removeTasks($, [stopped])
+        }
+      }
+    } catch {
+      // The count is corrected at the next stop.
+    }
+    return out
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      try {
+        await removeTasks($, endedTasks(e.text))
+      } catch {
+        // The count is corrected at the next stop.
+      }
+    }
+    return next(e)
+  })
+
+  on('classic.Stop', async ($, e, next) => {
+    await syncTasks($, e.background_tasks).catch(() => {})
+    return next(e)
+  })
+
+  on('classic.SubagentStop', async ($, e, next) => {
+    await syncTasks($, e.background_tasks).catch(() => {})
     return next(e)
   })
 
@@ -273,8 +346,7 @@ export const register: Register = on => {
     const d = (await read($, doc)) ?? (await loadLogo($))
     const m = await read($, meter)
     const act = await read($, activity)
-    const pos = dotPos(act.frame)
-    const scan = ' '.repeat(pos) + '.' + ' '.repeat(SCAN_WIDTH - 1 - pos)
+    const tasks = act.agents + act.background.length
     const now = await $.clock.now()
     let model = ''
     try {
@@ -319,10 +391,10 @@ export const register: Register = on => {
           </Box>
         )}
         <Box marginTop={1}>
-          {act.agents > 0 ? (
-            <Text color={GREY} wrap="truncate-end">{`${act.agents} terminators active ${' '.repeat(pos)}`}<Text color={redShade(100)}>⌖</Text>{' '.repeat(SCAN_WIDTH - 1 - pos)}</Text>
+          {tasks > 0 ? (
+            <Text color={GREY} wrap="truncate-end">{`${tasks} terminators active `}<Text color={redShade(100)}>⌖</Text></Text>
           ) : (
-            <Text color={GREY} wrap="truncate-end">{`searching for targets ${scan}`}</Text>
+            <Text color={GREY} wrap="truncate-end">searching for targets...</Text>
           )}
         </Box>
       </Box>
